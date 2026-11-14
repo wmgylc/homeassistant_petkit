@@ -67,6 +67,7 @@ from .const import (
     DOMAIN,
     FOUNTAIN_MEDIA_EVENTS,
     LOGGER,
+    LOGIN_RETRY_INTERVAL,
     MEDIA_SECTION,
     NOTIFICATION_CAT_FOUNTAIN_CWT_EMPTY,
     NOTIFICATION_CAT_FOUNTAIN_CWT_LOW,
@@ -463,16 +464,23 @@ async def async_setup_entry(
         update_interval=timedelta(seconds=DEFAULT_SCAN_INTERVAL),
         config_entry=entry,
     )
+    media_update_interval = timedelta(
+        minutes=entry.options.get(MEDIA_SECTION, {}).get(
+            CONF_SCAN_INTERVAL_MEDIA,
+            DEFAULT_SCAN_INTERVAL_MEDIA,
+        )
+    )
+    bluetooth_update_interval = timedelta(
+        minutes=entry.options.get(BT_SECTION, {}).get(
+            CONF_SCAN_INTERVAL_BLUETOOTH,
+            DEFAULT_SCAN_INTERVAL_BLUETOOTH,
+        )
+    )
     coordinator_media = PetkitMediaUpdateCoordinator(
         hass=hass,
         logger=LOGGER,
         name=f"{DOMAIN}.medias",
-        update_interval=timedelta(
-            minutes=entry.options.get(MEDIA_SECTION, {}).get(
-                CONF_SCAN_INTERVAL_MEDIA,
-                DEFAULT_SCAN_INTERVAL_MEDIA,
-            )
-        ),
+        update_interval=media_update_interval,
         config_entry=entry,
         data_coordinator=coordinator,
     )
@@ -480,30 +488,77 @@ async def async_setup_entry(
         hass=hass,
         logger=LOGGER,
         name=f"{DOMAIN}.bluetooth",
-        update_interval=timedelta(
-            minutes=entry.options.get(BT_SECTION, {}).get(
-                CONF_SCAN_INTERVAL_BLUETOOTH,
-                DEFAULT_SCAN_INTERVAL_BLUETOOTH,
-            )
-        ),
+        update_interval=bluetooth_update_interval,
         config_entry=entry,
         data_coordinator=coordinator,
     )
+    client = PetkitApiClient(
+        username=entry.data[CONF_USERNAME],
+        password=entry.data[CONF_PASSWORD],
+        region=entry.data.get(CONF_REGION, country_from_ha),
+        timezone=entry.data.get(CONF_TIME_ZONE, tz_from_ha),
+        session=async_get_clientsession(hass),
+        task_factory=hass.async_create_task,
+    )
     entry.runtime_data = PetkitData(
-        client=PetkitApiClient(
-            username=entry.data[CONF_USERNAME],
-            password=entry.data[CONF_PASSWORD],
-            region=entry.data.get(CONF_REGION, country_from_ha),
-            timezone=entry.data.get(CONF_TIME_ZONE, tz_from_ha),
-            session=async_get_clientsession(hass),
-        ),
+        client=client,
         integration=async_get_loaded_integration(hass, entry.domain),
         coordinator=coordinator,
         coordinator_media=coordinator_media,
         coordinator_bluetooth=coordinator_bluetooth,
     )
 
-    await coordinator.async_config_entry_first_refresh()
+    startup_auth_failed = False
+    setup_complete = False
+
+    async def async_handle_login_retry_state(pending: bool) -> None:
+        """Pause cloud polling during cooldown and resume after login recovers."""
+        retry_interval = timedelta(seconds=LOGIN_RETRY_INTERVAL)
+        if pending:
+            coordinator.update_interval = retry_interval
+            coordinator_media.update_interval = retry_interval
+            coordinator_bluetooth.update_interval = retry_interval
+            return
+
+        if startup_auth_failed:
+            LOGGER.info("Petkit login recovered; reloading the integration")
+            hass.config_entries.async_schedule_reload(entry.entry_id)
+            return
+
+        if not setup_complete:
+            return
+
+        coordinator.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
+        coordinator_media.update_interval = media_update_interval
+        coordinator_bluetooth.update_interval = bluetooth_update_interval
+        await coordinator.async_request_refresh()
+        await coordinator_media.async_request_refresh()
+        await coordinator_bluetooth.async_request_refresh()
+
+    client.set_login_retry_callback(async_handle_login_retry_state)
+    entry.async_on_unload(client.async_stop)
+
+    async def async_defer_setup_until_login_recovers() -> bool:
+        """Keep a failed-startup entry loaded until its hourly login retry."""
+        nonlocal startup_auth_failed
+        startup_auth_failed = True
+        entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+        if DOMAIN not in hass.data:
+            hass.data[DOMAIN] = {}
+        hass.data[DOMAIN][COORDINATOR] = coordinator
+        hass.data[DOMAIN][COORDINATOR_MEDIA] = coordinator_media
+        hass.data[DOMAIN][COORDINATOR_BLUETOOTH] = coordinator_bluetooth
+        LOGGER.warning(
+            "Petkit login failed during setup; retrying hourly until it succeeds"
+        )
+        return True
+
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except Exception:
+        if not client.login_retry_pending:
+            raise
+        return await async_defer_setup_until_login_recovers()
 
     # Login succeeded but PetKit returned no devices. Most common cause is
     # that the user logged in with a secondary account that has not yet
@@ -518,8 +573,13 @@ async def async_setup_entry(
             "integration."
         )
 
-    await coordinator_media.async_config_entry_first_refresh()
-    await coordinator_bluetooth.async_config_entry_first_refresh()
+    try:
+        await coordinator_media.async_config_entry_first_refresh()
+        await coordinator_bluetooth.async_config_entry_first_refresh()
+    except Exception:
+        if not client.login_retry_pending:
+            raise
+        return await async_defer_setup_until_login_recovers()
 
     # MQTT
 
@@ -553,6 +613,7 @@ async def async_setup_entry(
     hass.data[DOMAIN][COORDINATOR] = coordinator
     hass.data[DOMAIN][COORDINATOR_MEDIA] = coordinator_media
     hass.data[DOMAIN][COORDINATOR_BLUETOOTH] = coordinator_bluetooth
+    setup_complete = True
 
     # Register services (idempotent — only registers once per domain)
     if not hass.services.has_service(DOMAIN, SERVICE_SET_FEEDING_SCHEDULE):

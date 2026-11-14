@@ -25,6 +25,7 @@ class _FakePetKitClient:
         self._login_lock = asyncio.Lock()
         self.calls: Counter[str] = Counter()
         self.login_calls = 0
+        self.login_failures = 0
         self.fail_login = False
         self.fail_retry = False
 
@@ -32,7 +33,8 @@ class _FakePetKitClient:
         self.login_calls += 1
         await asyncio.sleep(0)
         if self.fail_login:
-            raise RuntimeError("credential-secret")
+            self.login_failures += 1
+            raise RuntimeError("fake-login-error")
         self._session = object()
 
     async def _run(self, name: str) -> str:
@@ -72,11 +74,13 @@ def _load_client_class():
     package.__path__ = []
     const = ModuleType(f"{package_name}.const")
     const.LOGGER = logging.getLogger(package_name)
+    const.LOGIN_RETRY_INTERVAL = 3600
 
     api = ModuleType("pypetkitapi")
     api.IotInfo = type("IotInfo", (), {})
     api.LiveFeed = type("LiveFeed", (), {})
     api.PetKitClient = _FakePetKitClient
+    api.PetkitSessionError = _SessionExpired
     api.PetkitSessionExpiredError = _SessionExpired
 
     previous_api = sys.modules.get("pypetkitapi")
@@ -211,19 +215,66 @@ def test_non_session_failure_is_not_retried():
     asyncio.run(exercise())
 
 
-def test_login_failure_does_not_log_exception_contents_or_retry(caplog):
-    """Login failures expose the exception type, not its potentially sensitive text."""
+def test_login_failure_is_sanitized_and_schedules_fallback(caplog):
+    """Login failures expose only the exception type and schedule a fallback."""
     client = PetkitApiClient()
     client.fail_login = True
     caplog.set_level(logging.ERROR, logger="_petkit_client_test")
 
-    with pytest.raises(RuntimeError, match="credential-secret"):
-        asyncio.run(client.get_live_feed(42))
+    async def exercise() -> None:
+        with pytest.raises(RuntimeError, match="fake-login-error"):
+            await client.get_live_feed(42)
+        assert client.login_retry_pending
+        await client.async_stop()
+
+    asyncio.run(exercise())
 
     assert client.calls["get_live_feed"] == 1
     assert "Petkit login failed" in caplog.text
     assert "RuntimeError" in caplog.text
-    assert "credential-secret" not in caplog.text
+    assert "fake-login-error" not in caplog.text
+
+
+def test_hourly_login_retry_repeats_until_success(caplog):
+    """One shared hourly retry continues until login recovers, without API retries."""
+
+    async def exercise() -> None:
+        client = PetkitApiClient(retry_interval=0.01)
+        client.fail_login = True
+        retry_states: list[bool] = []
+
+        async def on_retry_state(pending: bool) -> None:
+            retry_states.append(pending)
+
+        client.set_login_retry_callback(on_retry_state)
+        try:
+            with pytest.raises(RuntimeError, match="fake-login-error"):
+                await client.get_live_feed(42)
+
+            with pytest.raises(RuntimeError, match="retry is scheduled"):
+                await client.get_live_feed(42)
+            assert client.calls["get_live_feed"] == 1
+            assert client.login_calls == 1
+
+            while client.login_failures < 2:
+                await asyncio.sleep(0)
+            assert client.login_retry_pending
+
+            client.fail_login = False
+            while client.login_retry_pending:
+                await asyncio.sleep(0)
+
+            assert client.login_calls == 3
+            assert retry_states == [True, False]
+        finally:
+            await client.async_stop()
+
+    caplog.set_level(logging.INFO, logger="_petkit_client_test")
+    asyncio.run(exercise())
+
+    assert "Petkit hourly login retry failed (RuntimeError)" in caplog.text
+    assert "Petkit login retry succeeded" in caplog.text
+    assert "fake-login-error" not in caplog.text
 
 
 def test_retry_is_limited_to_once_and_reports_failure_type_only(caplog):

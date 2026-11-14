@@ -49,6 +49,7 @@ from .const import (
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
     LOGGER,
+    LOGIN_RETRY_INTERVAL,
     MEDIA_SECTION,
     SCAN_INTERVAL_FAST,
     SCAN_INTERVAL_SLOW,
@@ -113,6 +114,10 @@ class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
         await self._update_smart_polling()
 
         client = self.config_entry.runtime_data.client
+        if client.login_retry_pending:
+            self.update_interval = timedelta(seconds=LOGIN_RETRY_INTERVAL)
+            raise UpdateFailed("Petkit login retry is pending")
+
         try:
             await client.get_devices_data()
         except (
@@ -121,9 +126,15 @@ class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
             PetkitAuthenticationUnregisteredEmailError,
             PetkitRegionalServerNotFoundError,
         ) as exception:
+            if client.login_retry_pending:
+                raise UpdateFailed("Petkit login retry is pending") from exception
             raise ConfigEntryAuthFailed(exception) from exception
         except PypetkitError as exception:
             raise UpdateFailed(exception) from exception
+        except Exception as exception:
+            if client.login_retry_pending:
+                raise UpdateFailed("Petkit login retry is pending") from exception
+            raise
         else:
             data = client.petkit_entities
             previous_devices = self.previous_devices
@@ -205,6 +216,11 @@ class PetkitMediaUpdateCoordinator(DataUpdateCoordinator):
         self,
     ) -> dict[str, list[MediaFile]]:
         """Update data via library."""
+
+        client = self.config_entry.runtime_data.client
+        if client.login_retry_pending:
+            self.update_interval = timedelta(seconds=LOGIN_RETRY_INTERVAL)
+            return self.media_table
 
         self.hass.async_create_task(
             self._async_update_media_files(self.data_coordinator.current_devices)
@@ -307,6 +323,10 @@ class PetkitBluetoothUpdateCoordinator(DataUpdateCoordinator):
         self,
     ) -> dict[int, Any]:
         """Update data via connecting to bluetooth (over API)."""
+        if self.config.runtime_data.client.login_retry_pending:
+            self.update_interval = timedelta(seconds=LOGIN_RETRY_INTERVAL)
+            return self.last_update_timestamps
+
         updated_fountain = {}
 
         if not self.config.options.get(BT_SECTION, {}).get(
