@@ -160,6 +160,13 @@ class PetkitDataUpdateCoordinator(DataUpdateCoordinator):
                             remove_config_entry_id=self.config_entry.entry_id,
                         )
             self.previous_devices = self.current_devices
+            mqtt_listener = getattr(
+                self.config_entry.runtime_data, "mqtt_listener", None
+            )
+            if mqtt_listener is not None and hasattr(
+                mqtt_listener, "async_check_rest_activity"
+            ):
+                await mqtt_listener.async_check_rest_activity(data)
             return data
 
 

@@ -13,8 +13,16 @@ from types import ModuleType
 import pytest
 
 
-class _SessionExpired(Exception):
-    """Fake library session-expired error."""
+class _PypetkitError(Exception):
+    """Fake base pypetkitapi error."""
+
+
+class _SessionError(_PypetkitError):
+    """Fake library session error (sibling of expired error)."""
+
+
+class _SessionExpired(_PypetkitError):
+    """Fake library session-expired error (sibling of session error)."""
 
 
 class _FakePetKitClient:
@@ -28,14 +36,23 @@ class _FakePetKitClient:
         self.login_failures = 0
         self.fail_login = False
         self.fail_retry = False
+        self.retry_session_error: type[Exception] | None = None
+        self.first_error_cls: type[Exception] = _SessionExpired
+        self.active_logins = 0
+        self.max_concurrent_logins = 0
 
     async def login(self, valid_code: str | None = None) -> None:
         self.login_calls += 1
-        await asyncio.sleep(0)
-        if self.fail_login:
-            self.login_failures += 1
-            raise RuntimeError("fake-login-error")
-        self._session = object()
+        self.active_logins += 1
+        self.max_concurrent_logins = max(self.max_concurrent_logins, self.active_logins)
+        try:
+            await asyncio.sleep(0.01)
+            if self.fail_login:
+                self.login_failures += 1
+                raise RuntimeError("fake-login-error")
+            self._session = object()
+        finally:
+            self.active_logins -= 1
 
     async def _run(self, name: str) -> str:
         self.calls[name] += 1
@@ -45,10 +62,12 @@ class _FakePetKitClient:
             if name == "get_devices_data":
 
                 async def expired_task() -> None:
-                    raise _SessionExpired
+                    raise self.first_error_cls
 
                 await self._safe_gather([expired_task()], "main_tasks")
-            raise _SessionExpired
+            raise self.first_error_cls
+        if self.retry_session_error is not None:
+            raise self.retry_session_error
         if self.fail_retry:
             raise TimeoutError("credential-secret")
         return name
@@ -80,7 +99,7 @@ def _load_client_class():
     api.IotInfo = type("IotInfo", (), {})
     api.LiveFeed = type("LiveFeed", (), {})
     api.PetKitClient = _FakePetKitClient
-    api.PetkitSessionError = _SessionExpired
+    api.PetkitSessionError = _SessionError
     api.PetkitSessionExpiredError = _SessionExpired
 
     previous_api = sys.modules.get("pypetkitapi")
@@ -94,9 +113,7 @@ def _load_client_class():
             / "petkit"
             / "client.py"
         )
-        spec = importlib.util.spec_from_file_location(
-            f"{package_name}.client", source
-        )
+        spec = importlib.util.spec_from_file_location(f"{package_name}.client", source)
         assert spec and spec.loader
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module
@@ -114,6 +131,12 @@ def _load_client_class():
 PetkitApiClient = _load_client_class()
 
 
+def test_session_error_classes_are_independent_siblings():
+    """Test stubs mirror pypetkitapi 1.31.1 where the two errors do not inherit."""
+    assert not issubclass(_SessionExpired, _SessionError)
+    assert not issubclass(_SessionError, _SessionExpired)
+
+
 def test_authenticated_api_methods_share_one_recovery_path():
     """All session-bound public methods use one login-and-retry implementation."""
 
@@ -127,11 +150,38 @@ def test_authenticated_api_methods_share_one_recovery_path():
                 lambda client: client.send_api_request(42, "action"),
             ),
         )
-        for method_name, call in cases:
-            client = PetkitApiClient()
-            await call(client)
-            assert client.calls[method_name] == 2
-            assert client.login_calls == 1
+        for error_cls in (_SessionError, _SessionExpired):
+            for method_name, call in cases:
+                client = PetkitApiClient()
+                client.first_error_cls = error_cls
+                await call(client)
+                assert client.calls[method_name] == 2
+                assert client.login_calls == 1
+
+    asyncio.run(exercise())
+
+
+def test_safe_gather_lets_session_expired_escape_and_triggers_relogin():
+    """_safe_gather must re-raise PetkitSessionExpiredError so recovery runs."""
+
+    async def exercise() -> None:
+        client = PetkitApiClient()
+        client.first_error_cls = _SessionExpired
+        await client.get_devices_data()
+        assert client.calls["get_devices_data"] == 2
+        assert client.login_calls == 1
+
+    asyncio.run(exercise())
+
+
+def test_login_is_serialized_by_login_lock():
+    """Concurrent direct login() calls are serialized by _login_lock."""
+
+    async def exercise() -> None:
+        client = PetkitApiClient()
+        await asyncio.gather(client.login(), client.login(), client.login())
+        assert client.login_calls == 3
+        assert client.max_concurrent_logins == 1
 
     asyncio.run(exercise())
 
@@ -290,3 +340,32 @@ def test_retry_is_limited_to_once_and_reports_failure_type_only(caplog):
     assert client.login_calls == 1
     assert "after new login (TimeoutError)" in caplog.text
     assert "credential-secret" not in caplog.text
+
+
+def test_retry_session_expired_does_not_schedule_hourly_cooldown(caplog):
+    """If relogin succeeds but the immediate retry still hits session expiry, do not freeze."""
+    client = PetkitApiClient()
+    client.retry_session_error = _SessionExpired
+    caplog.set_level(logging.ERROR, logger="_petkit_client_test")
+
+    async def exercise() -> None:
+        with pytest.raises(_SessionExpired):
+            await client.get_live_feed(42)
+        assert not client.login_retry_pending
+        assert client.calls["get_live_feed"] == 2
+        assert client.login_calls == 1
+
+    asyncio.run(exercise())
+    assert "after new login (_SessionExpired)" in caplog.text
+
+
+def test_validate_session_reentry_does_not_deadlock():
+    """Library validate_session holds _login_lock before calling self.login()."""
+
+    async def exercise() -> None:
+        client = PetkitApiClient()
+        async with client._login_lock:  # noqa: SLF001
+            await asyncio.wait_for(client.login(), timeout=1.0)
+        assert client.login_calls == 1
+
+    asyncio.run(exercise())

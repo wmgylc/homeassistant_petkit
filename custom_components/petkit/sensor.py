@@ -65,6 +65,7 @@ from .utils import (
     count_drink_events,
     get_last_drink_attributes,
     get_last_drink_pet,
+    get_litter_event_attributes,
     get_raw_drink_data,
     get_raw_feed_plan_from_schedule,
     get_raw_schedule,
@@ -403,6 +404,9 @@ SENSOR_MAPPING: dict[type[PetkitDevices], list[PetKitSensorDesc]] = {
             key="Litter last event",
             translation_key="litter_last_event",
             value=lambda device: map_litter_event(device.device_records),
+            attributes=lambda device: get_litter_event_attributes(
+                device.device_records
+            ),
             force_add=DEVICES_LITTER_BOX,
         ),
         PetKitSensorDesc(
