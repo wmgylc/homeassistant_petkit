@@ -73,6 +73,7 @@ from .const import (
     NOTIFICATION_CAT_FOUNTAIN_CWT_LOW,
     NOTIFICATION_CAT_FOUNTAIN_WT_FULL,
     NOTIFICATION_SECTION,
+    SCAN_INTERVAL_SLOW,
 )
 from .coordinator import (
     PetkitBluetoothUpdateCoordinator,
@@ -80,7 +81,7 @@ from .coordinator import (
     PetkitMediaUpdateCoordinator,
 )
 from .data import PetkitData
-from .iot_mqtt import PetkitIotMqttListener
+from .iot_mqtt import MqttConnectionStatus, PetkitIotMqttListener
 from .notifications import PetkitNotificationManager
 from .schedule import (
     add_schedule_entry,
@@ -528,7 +529,14 @@ async def async_setup_entry(
         if not setup_complete:
             return
 
-        coordinator.update_interval = timedelta(seconds=DEFAULT_SCAN_INTERVAL)
+        mqtt_listener = getattr(entry.runtime_data, "mqtt_listener", None)
+        interval = (
+            SCAN_INTERVAL_SLOW
+            if mqtt_listener is not None
+            and mqtt_listener.connection_status == MqttConnectionStatus.CONNECTED
+            else DEFAULT_SCAN_INTERVAL
+        )
+        coordinator.update_interval = timedelta(seconds=interval)
         coordinator_media.update_interval = media_update_interval
         coordinator_bluetooth.update_interval = bluetooth_update_interval
         await coordinator.async_request_refresh()

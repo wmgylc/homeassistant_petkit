@@ -5,17 +5,71 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from typing import Any, TypeVar
+from types import TracebackType
+from typing import Any, Self, TypeVar
 
-from pypetkitapi import IotInfo, LiveFeed, PetKitClient, PetkitSessionError
+from pypetkitapi import (
+    IotInfo,
+    LiveFeed,
+    PetKitClient,
+    PetkitSessionError,
+    PetkitSessionExpiredError,
+)
 
 from .const import LOGGER, LOGIN_RETRY_INTERVAL
+
+SESSION_ERRORS = (PetkitSessionError, PetkitSessionExpiredError)
 
 _ResultT = TypeVar("_ResultT")
 
 
 class PetkitLoginRetryPendingError(RuntimeError):
     """Raised while the shared client is waiting for its next login retry."""
+
+
+class _ReentrantAsyncLock:
+    """Task-reentrant asyncio lock compatible with pypetkitapi's ``_login_lock``."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[Any] | None = None
+        self._depth = 0
+
+    def locked(self) -> bool:
+        """Return whether the lock is currently held."""
+        return self._lock.locked()
+
+    async def acquire(self) -> bool:
+        """Acquire the lock, allowing re-entry by the owning asyncio task."""
+        current = asyncio.current_task()
+        if self._owner is current and current is not None:
+            self._depth += 1
+            return True
+        await self._lock.acquire()
+        self._owner = current
+        self._depth = 1
+        return True
+
+    def release(self) -> None:
+        """Release one level of acquisition by the owning asyncio task."""
+        if self._depth > 1:
+            self._depth -= 1
+            return
+        self._depth = 0
+        self._owner = None
+        self._lock.release()
+
+    async def __aenter__(self) -> Self:
+        await self.acquire()
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        self.release()
 
 
 class PetkitApiClient(PetKitClient):
@@ -30,6 +84,7 @@ class PetkitApiClient(PetKitClient):
     ) -> None:
         """Initialize the client and track successful logins."""
         super().__init__(*args, **kwargs)
+        self._login_lock = _ReentrantAsyncLock()
         self._session_generation = 0
         self._task_factory = task_factory or asyncio.create_task
         self._login_retry_interval = retry_interval
@@ -79,23 +134,30 @@ class PetkitApiClient(PetKitClient):
             raise
         self._session_generation += 1
 
-    async def login(self, valid_code: str | None = None) -> None:
-        """Track successful logins, including those initiated by the library."""
+    async def _async_login_unlocked(self, valid_code: str | None = None) -> None:
+        """Perform a login while the caller already holds ``_login_lock``."""
         if self._login_retry_pending:
             raise PetkitLoginRetryPendingError("Petkit login retry is scheduled")
+        await self._async_login_once(valid_code)
+
+    async def login(self, valid_code: str | None = None) -> None:
+        """Track successful logins, including those initiated by the library."""
         try:
-            await self._async_login_once(valid_code)
+            async with self._login_lock:
+                await self._async_login_unlocked(valid_code)
+        except PetkitLoginRetryPendingError:
+            raise
         except Exception:
             await self._async_schedule_login_retry()
             raise
 
     async def _async_schedule_login_retry(self) -> None:
         """Start one shared retry loop after the first failed login."""
-        if self._login_retry_pending:
-            return
-
-        self._login_retry_pending = True
-        self._login_retry_task = self._task_factory(self._async_login_retry_loop())
+        async with self._login_lock:
+            if self._login_retry_pending:
+                return
+            self._login_retry_pending = True
+            self._login_retry_task = self._task_factory(self._async_login_retry_loop())
         await self._notify_login_retry_state(True)
 
     async def _async_login_retry_loop(self) -> None:
@@ -107,11 +169,11 @@ class PetkitApiClient(PetKitClient):
                 try:
                     async with self._login_lock:
                         await self._async_login_once(scheduled_retry=True)
+                        self._login_retry_pending = False
+                        self._login_retry_task = None
                 except Exception:  # noqa: BLE001
                     continue
 
-                self._login_retry_pending = False
-                self._login_retry_task = None
                 LOGGER.info("Petkit login retry succeeded")
                 await self._notify_login_retry_state(False)
                 return
@@ -140,7 +202,7 @@ class PetkitApiClient(PetKitClient):
         for result in results:
             if isinstance(result, asyncio.CancelledError):
                 raise result
-            if isinstance(result, PetkitSessionError):
+            if isinstance(result, SESSION_ERRORS):
                 raise result
             if isinstance(result, Exception):
                 has_errors = True
@@ -161,26 +223,32 @@ class PetkitApiClient(PetKitClient):
         operation_name = getattr(operation, "__name__", "operation")
         try:
             result = await operation(*args, **kwargs)
-        except PetkitSessionError:
+        except SESSION_ERRORS as session_error:
             relogin_performed = False
+            schedule_retry = False
+            login_error: Exception | None = None
             async with self._login_lock:
                 needs_login = (
                     self._session is None or generation == self._session_generation
                 )
                 if needs_login:
                     try:
-                        await self.login()
-                    except Exception as exception:
-                        if not isinstance(exception, PetkitLoginRetryPendingError):
-                            await self._async_schedule_login_retry()
+                        await self._async_login_unlocked()
+                    except PetkitLoginRetryPendingError:
                         raise
-                    relogin_performed = True
+                    except Exception as exception:  # noqa: BLE001
+                        schedule_retry = True
+                        login_error = exception
+                    else:
+                        relogin_performed = True
+
+            if schedule_retry and login_error is not None:
+                await self._async_schedule_login_retry()
+                raise login_error from session_error
 
             try:
                 result = await operation(*args, **kwargs)
             except Exception as exception:
-                if isinstance(exception, PetkitSessionError):
-                    await self._async_schedule_login_retry()
                 refresh_source = "new login" if relogin_performed else "shared login"
                 LOGGER.error(
                     "Petkit session recovery failed for %s after %s (%s)",

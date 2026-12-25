@@ -18,6 +18,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import ssl
 from typing import Any
@@ -81,6 +82,12 @@ _SSL_CONTEXT = _create_mqtt_ssl_context()
 _HOST_PORT_RE = re.compile(r"^(?P<host>.+?)(?::(?P<port>\d+))?$")
 _SCHEME_RE = re.compile(r"^(?:tcp|ssl|mqtt|mqtts|tls)://", re.IGNORECASE)
 
+MQTT_STARTUP_RETRY_INITIAL_DELAY = 30
+MQTT_STARTUP_RETRY_MAX_DELAY = 300
+MQTT_SILENT_SUBSCRIPTION_GRACE_S = 120
+MQTT_SILENT_LAG_THRESHOLD_S = 15 * 60
+MQTT_SILENT_BACKOFF_SECONDS = (15 * 60, 30 * 60, 60 * 60, 6 * 60 * 60)
+
 
 class MqttConnectionStatus(StrEnum):
     """MQTT connection status."""
@@ -131,6 +138,47 @@ class ParsedIoTMessage:
     message_type: str | None = None
     payload: MqttPayload | None = None
     raw: dict[str, Any] = field(default_factory=dict)
+
+
+def _normalize_unix_timestamp(raw: Any) -> float | None:
+    """Normalize a seconds or milliseconds unix timestamp to float seconds."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        return None
+    if value > 1e11:
+        value /= 1000.0
+    return value
+
+
+def _extract_latest_activity_timestamp(
+    entities: dict[int, Any], now_ts: float
+) -> float | None:
+    """Return the latest valid non-future event timestamp across REST entities."""
+    latest: float | None = None
+    max_allowed = now_ts + 60.0
+
+    for entity in entities.values():
+        records = getattr(entity, "device_records", None)
+        if not isinstance(records, list):
+            continue
+        for record in records:
+            if record is None:
+                continue
+            outer_ts = _normalize_unix_timestamp(getattr(record, "timestamp", None))
+            if outer_ts is not None and outer_ts <= max_allowed:
+                if latest is None or outer_ts > latest:
+                    latest = outer_ts
+            for sub in getattr(record, "sub_content", None) or []:
+                if sub is None:
+                    continue
+                sub_ts = _normalize_unix_timestamp(getattr(sub, "timestamp", None))
+                if sub_ts is not None and sub_ts <= max_allowed:
+                    if latest is None or sub_ts > latest:
+                        latest = sub_ts
+
+    return latest
 
 
 def _aliyun_mqtt_sign(
@@ -251,17 +299,23 @@ class PetkitIotMqttListener:
         coordinator: PetkitDataUpdateCoordinator,
         *,
         refresh_debounce_s: float = 0.5,
+        startup_retry_initial_delay: float = MQTT_STARTUP_RETRY_INITIAL_DELAY,
+        startup_retry_max_delay: float = MQTT_STARTUP_RETRY_MAX_DELAY,
     ) -> None:
         """Init PetkitIotMqttListener"""
         self.hass = hass
         self.client = client
         self.coordinator = coordinator
         self.refresh_debounce_s = refresh_debounce_s
+        self._startup_retry_initial_delay = startup_retry_initial_delay
+        self._startup_retry_max_delay = startup_retry_max_delay
 
         self._mqtt_client = None
         self._subscribe_topics: list[str] = []
         self._refresh_task: asyncio.Task | None = None
         self._watchdog_task: asyncio.Task | None = None
+        self._startup_retry_task: asyncio.Task | None = None
+        self._reconnect_task: asyncio.Task | None = None
         self._started = False
         self._petkit_device_name: str | None = None
         self._petkit_product_key: str | None = None
@@ -271,6 +325,9 @@ class PetkitIotMqttListener:
         self._connection_status = MqttConnectionStatus.NOT_STARTED
         self._messages_received: int = 0
         self._last_message_at: datetime | None = None
+        self._subscribed_at: datetime | None = None
+        self._silent_backoff_index: int = 0
+        self._last_silent_reconnect_at: datetime | None = None
         self._first_message_logged = False
 
     @property
@@ -287,6 +344,10 @@ class PetkitIotMqttListener:
             "last_message_at": (
                 self._last_message_at.isoformat() if self._last_message_at else None
             ),
+            "subscribed_at": (
+                self._subscribed_at.isoformat() if self._subscribed_at else None
+            ),
+            "silent_backoff_index": self._silent_backoff_index,
             "buffer_size": len(self._recent_messages),
             "topics": list(self._subscribe_topics),
         }
@@ -302,26 +363,62 @@ class PetkitIotMqttListener:
             self._connection_status = MqttConnectionStatus.FAILED
             return
 
+        connected = await self._async_connect_once()
+        if not connected and self._started:
+            self._schedule_startup_retry()
+
+    def _schedule_startup_retry(self) -> None:
+        """Schedule a background retry loop for failed MQTT startup."""
+        if not self._started:
+            return
+        if self._startup_retry_task is not None and not self._startup_retry_task.done():
+            return
+        self._startup_retry_task = self.hass.async_create_task(
+            self._async_startup_retry_loop()
+        )
+
+    async def _async_startup_retry_loop(self) -> None:
+        """Retry fetching MQTT config and connecting with exponential backoff."""
+        delay = self._startup_retry_initial_delay
+        current_task = asyncio.current_task()
+        try:
+            while self._started:
+                LOGGER.debug("Retrying Petkit MQTT startup in %s seconds", delay)
+                await asyncio.sleep(delay)
+                if not self._started:
+                    return
+                if await self._async_connect_once():
+                    return
+                delay = min(delay * 2, self._startup_retry_max_delay)
+        finally:
+            if self._startup_retry_task is current_task:
+                self._startup_retry_task = None
+
+    async def _async_connect_once(self) -> bool:
+        """Fetch IoT MQTT credentials and start one paho client."""
         try:
             iot = await self.client.get_iot_mqtt_config()
         except Exception as err:  # noqa: BLE001
             LOGGER.warning("Failed to fetch Petkit IoT MQTT config: %s", err)
             self._connection_status = MqttConnectionStatus.FAILED
-            return
+            return False
+
+        if not self._started:
+            return False
 
         if not (
             iot.mqtt_host and iot.device_name and iot.device_secret and iot.product_key
         ):
             LOGGER.warning("Config is missing required fields; listener disabled")
             self._connection_status = MqttConnectionStatus.FAILED
-            return
+            return False
 
         try:
             endpoint = _parse_mqtt_host(iot.mqtt_host)
         except ValueError as err:
             LOGGER.warning("Invalid host %r: %s", iot.mqtt_host, err)
             self._connection_status = MqttConnectionStatus.FAILED
-            return
+            return False
 
         self._petkit_device_name = iot.device_name
         self._petkit_product_key = iot.product_key
@@ -368,8 +465,10 @@ class PetkitIotMqttListener:
             self._mqtt_client = None
             self._subscribe_topics = []
             self._connection_status = MqttConnectionStatus.FAILED
-            return
+            return False
 
+        if self._watchdog_task is not None and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
         self._watchdog_task = self.hass.async_create_task(self._connection_watchdog())
 
         LOGGER.debug(
@@ -378,24 +477,16 @@ class PetkitIotMqttListener:
             endpoint.port,
             self._subscribe_topics,
         )
+        return True
 
-    async def async_stop(self) -> None:
-        """Stop the MQTT listener and cleanup resources."""
-        self._started = False
-
-        if self._refresh_task is not None:
-            self._refresh_task.cancel()
-            self._refresh_task = None
-
-        if getattr(self, "_watchdog_task", None) is not None:
-            self._watchdog_task.cancel()
-            self._watchdog_task = None
-
+    async def _async_teardown_client(self) -> None:
+        """Disconnect and stop the paho client loop without blocking the event loop."""
         client = self._mqtt_client
         self._mqtt_client = None
         self._subscribe_topics = []
         self._petkit_device_name = None
         self._petkit_product_key = None
+        self._subscribed_at = None
 
         if client is None:
             return
@@ -406,10 +497,44 @@ class PetkitIotMqttListener:
             LOGGER.debug("Disconnect raised: %s", err, exc_info=True)
 
         try:
-            client.loop_stop()
+            await self.hass.async_add_executor_job(client.loop_stop)
         except Exception as err:
             LOGGER.debug("Loop_stop raised: %s", err, exc_info=True)
 
+    async def _async_reconnect_with_fresh_config(self) -> None:
+        """Tear down the current MQTT client and reconnect with fresh IoT credentials."""
+        current_task = asyncio.current_task()
+        try:
+            if self._watchdog_task is not None and not self._watchdog_task.done():
+                self._watchdog_task.cancel()
+                self._watchdog_task = None
+            await self._async_teardown_client()
+            if not self._started:
+                return
+            connected = await self._async_connect_once()
+            if not connected and self._started:
+                self._schedule_startup_retry()
+        finally:
+            if self._reconnect_task is current_task:
+                self._reconnect_task = None
+
+    async def async_stop(self) -> None:
+        """Stop the MQTT listener and cleanup resources."""
+        self._started = False
+        current_task = asyncio.current_task()
+
+        for attr in (
+            "_refresh_task",
+            "_watchdog_task",
+            "_startup_retry_task",
+            "_reconnect_task",
+        ):
+            task = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if task is not None and task is not current_task:
+                task.cancel()
+
+        await self._async_teardown_client()
         self._connection_status = MqttConnectionStatus.DISCONNECTED
         LOGGER.debug("Listener stopped")
 
@@ -431,21 +556,25 @@ class PetkitIotMqttListener:
 
     def _on_subscribe(self, client, userdata, mid, reason_code_list, properties):
         """Handle subscribe callback."""
-        if reason_code_list[0].is_failure:
-            LOGGER.warning("Broker rejected you subscription: %s", reason_code_list[0])
-        else:
-            LOGGER.info("Subscribed to %s", self._subscribe_topics)
+        if not reason_code_list:
+            LOGGER.warning("Broker returned empty subscription reason codes")
+            return
+        if reason_code_list and reason_code_list[0].is_failure:
+            LOGGER.warning("Broker rejected your subscription: %s", reason_code_list[0])
+            return
 
-            self._connection_status = MqttConnectionStatus.CONNECTED
-            self.hass.loop.call_soon_threadsafe(
-                self._set_polling_interval, SCAN_INTERVAL_SLOW
-            )
-            self.hass.loop.call_soon_threadsafe(
-                self._update_coordinator_mqtt_state, True
-            )
+        LOGGER.info("Subscribed to %s", self._subscribe_topics)
+        client.reconnect_delay_set(min_delay=10, max_delay=300)
+        self._subscribed_at = dt_util.utcnow()
+        self._connection_status = MqttConnectionStatus.CONNECTED
+        self.hass.loop.call_soon_threadsafe(
+            self._set_polling_interval, SCAN_INTERVAL_SLOW
+        )
+        self.hass.loop.call_soon_threadsafe(self._update_coordinator_mqtt_state, True)
 
     def _on_disconnect(self, client, userdata, flags, reason_code, properties) -> None:
         """Handle a MQTT disconnect."""
+        self._subscribed_at = None
         if reason_code != 0:
             LOGGER.warning("Disconnected unexpectedly (reason_code=%s)", reason_code)
             self._connection_status = MqttConnectionStatus.DISCONNECTED
@@ -468,6 +597,10 @@ class PetkitIotMqttListener:
         """Handle an incoming MQTT message on the HA event loop thread."""
         self._messages_received += 1
         self._last_message_at = dt_util.utcnow()
+        self._silent_backoff_index = 0
+        if not self._first_message_logged:
+            LOGGER.info("First Petkit MQTT message received (topic=%s)", topic)
+            self._first_message_logged = True
 
         payload_encoding = "utf-8"
         try:
@@ -484,7 +617,7 @@ class PetkitIotMqttListener:
                 _parse_iot_message, payload_text
             )
 
-        # Log every message at INFO with useful detail
+        # Log every message at DEBUG with useful detail
         if parsed and parsed.payload and parsed.payload.inner:
             inner_type_str = parsed.payload.inner.inner_type
             LOGGER.debug(
@@ -520,6 +653,64 @@ class PetkitIotMqttListener:
         self.hass.bus.async_fire("petkit_mqtt_message", event_data)
 
         self._schedule_refresh()
+
+    async def async_check_rest_activity(self, entities: dict[int, Any]) -> bool:
+        """Detect silent MQTT fake-online state by cross-checking REST activity."""
+        if (
+            self._connection_status != MqttConnectionStatus.CONNECTED
+            or self._subscribed_at is None
+        ):
+            return False
+
+        now = dt_util.utcnow()
+        latest_activity_ts = _extract_latest_activity_timestamp(
+            entities, now.timestamp()
+        )
+        if latest_activity_ts is None:
+            return False
+
+        subscribed_ts = self._subscribed_at.timestamp()
+        if latest_activity_ts <= subscribed_ts + MQTT_SILENT_SUBSCRIPTION_GRACE_S:
+            return False
+
+        reference_ts = (
+            max(self._last_message_at.timestamp(), subscribed_ts)
+            if self._last_message_at is not None
+            else subscribed_ts
+        )
+        lag_s = latest_activity_ts - reference_ts
+        if lag_s <= MQTT_SILENT_LAG_THRESHOLD_S:
+            return False
+
+        cooldown_s = MQTT_SILENT_BACKOFF_SECONDS[
+            min(self._silent_backoff_index, len(MQTT_SILENT_BACKOFF_SECONDS) - 1)
+        ]
+        if (
+            self._last_silent_reconnect_at is not None
+            and (now - self._last_silent_reconnect_at).total_seconds() < cooldown_s
+        ):
+            return False
+
+        LOGGER.warning(
+            "Detected silent Petkit MQTT session (REST activity %.0fs newer than last "
+            "MQTT signal); downgrading polling and reconnecting (cooldown=%ss)",
+            lag_s,
+            cooldown_s,
+        )
+        self._connection_status = MqttConnectionStatus.DISCONNECTED
+        self._subscribed_at = None
+        self._update_coordinator_mqtt_state(False)
+        self._set_polling_interval(DEFAULT_SCAN_INTERVAL)
+        self._last_silent_reconnect_at = now
+        self._silent_backoff_index = min(
+            self._silent_backoff_index + 1,
+            len(MQTT_SILENT_BACKOFF_SECONDS) - 1,
+        )
+        if self._reconnect_task is None or self._reconnect_task.done():
+            self._reconnect_task = self.hass.async_create_task(
+                self._async_reconnect_with_fresh_config()
+            )
+        return True
 
     def get_recent_messages(
         self, *, limit: int = 1, topic_contains: str | None = None

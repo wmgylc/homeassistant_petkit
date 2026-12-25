@@ -1,6 +1,7 @@
 """Util functions for the Petkit integration."""
 
-from datetime import datetime
+from datetime import UTC, datetime
+import math
 from typing import Any
 
 from pypetkitapi import FOUNTAIN_WITH_CAMERA, LitterRecord, RecordsItems, WorkState
@@ -514,6 +515,103 @@ def map_litter_event(litter_event: list[LitterRecord | None]) -> str | None:
     except KeyError:
         LOGGER.debug("Unknown event type result: %s", event_type)
         return f"event_type_{event_type}_unknown"
+
+
+def _normalize_unix_timestamp(raw: Any) -> float | None:
+    """Normalize a seconds or milliseconds unix timestamp to float seconds."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    if not math.isfinite(value) or value <= 0:
+        return None
+    if value > 1e11:
+        value /= 1000.0
+    return value
+
+
+def _format_utc_iso(ts: float | None) -> str | None:
+    """Format a normalized unix timestamp as a UTC ISO-8601 string."""
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(ts, tz=UTC).isoformat()
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def get_litter_event_attributes(
+    litter_records: list[LitterRecord | None] | None,
+) -> dict[str, str | None]:
+    """Scan all litter records to surface clean completion and pet-out timestamps."""
+    last_event_ts: float | None = None
+    last_clean_ts: float | None = None
+    last_clean_event: str | None = None
+    last_pet_out_ts: float | None = None
+
+    if isinstance(litter_records, list):
+        for record in litter_records:
+            if record is None:
+                continue
+
+            outer_ts = _normalize_unix_timestamp(getattr(record, "timestamp", None))
+            enum_type = getattr(record, "enum_event_type", None)
+
+            if outer_ts is not None and (
+                last_event_ts is None or outer_ts > last_event_ts
+            ):
+                last_event_ts = outer_ts
+
+            if outer_ts is not None and enum_type == "clean_over":
+                if last_clean_ts is None or outer_ts > last_clean_ts:
+                    last_clean_ts = outer_ts
+                    last_clean_event = "clean_over"
+
+            if outer_ts is not None and enum_type == "pet_out":
+                if last_pet_out_ts is None or outer_ts > last_pet_out_ts:
+                    last_pet_out_ts = outer_ts
+
+            sub_content = getattr(record, "sub_content", None) or []
+            for sub in sub_content:
+                if sub is None:
+                    continue
+                sub_ts = _normalize_unix_timestamp(getattr(sub, "timestamp", None))
+                if sub_ts is None:
+                    sub_ts = outer_ts
+
+                if sub_ts is not None and (
+                    last_event_ts is None or sub_ts > last_event_ts
+                ):
+                    last_event_ts = sub_ts
+
+                event_type = getattr(sub, "event_type", None)
+                content = getattr(sub, "content", None)
+                result = (
+                    getattr(content, "result", None) if content is not None else None
+                )
+                reason = (
+                    getattr(content, "start_reason", None)
+                    if content is not None
+                    else None
+                )
+
+                if sub_ts is not None and event_type == 5 and result == 0:
+                    clean_event_name = (
+                        EVENT_MAPPING.get(5, {}).get(0, {}).get(reason, "clean_over")
+                    )
+                    if last_clean_ts is None or sub_ts >= last_clean_ts:
+                        last_clean_ts = sub_ts
+                        last_clean_event = clean_event_name
+
+                if sub_ts is not None and event_type == 10:
+                    if last_pet_out_ts is None or sub_ts > last_pet_out_ts:
+                        last_pet_out_ts = sub_ts
+
+    return {
+        "last_event_at": _format_utc_iso(last_event_ts),
+        "last_clean_completed_at": _format_utc_iso(last_clean_ts),
+        "last_clean_event": last_clean_event if last_clean_ts is not None else None,
+        "last_pet_out_at": _format_utc_iso(last_pet_out_ts),
+    }
 
 
 DRINK_EVENT = "drink_over"
